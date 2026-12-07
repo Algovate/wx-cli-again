@@ -1,4 +1,5 @@
 pub mod attachments;
+mod backfill;
 pub mod biz_articles;
 pub mod contacts;
 pub mod daemon_cmd;
@@ -7,6 +8,7 @@ pub mod export;
 pub mod extract;
 pub mod favorites;
 pub mod history;
+mod incremental_state;
 pub(crate) mod init;
 pub mod key_cmd;
 pub mod media;
@@ -367,7 +369,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 实时监听新消息（轮询 session.db）
+    /// 持续轮询本地消息分片
     Watch {
         /// 轮询间隔毫秒
         #[arg(long, default_value = "1500")]
@@ -377,6 +379,22 @@ enum Commands {
         limit: usize,
         #[arg(long)]
         json: bool,
+        /// 每行输出一条 JSON 消息
+        #[arg(long, conflicts_with = "json")]
+        jsonl: bool,
+    },
+    /// 分页回补本地历史消息
+    Backfill {
+        #[arg(long)]
+        since: String,
+        #[arg(long)]
+        until: String,
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(short = 'n', long, default_value = "200")]
+        limit: usize,
+        #[arg(long)]
+        jsonl: bool,
     },
     /// 媒体工具（语音等）
     Media {
@@ -663,19 +681,12 @@ fn dispatch(cli: Cli) -> Result<()> {
                 debug_source: base_debug_source,
             },
         ),
-        Commands::Watch {
-            interval,
-            limit,
-            json,
-        } => watch::cmd_watch(
-            interval,
-            limit,
-            OutputOpts {
-                json,
-                with_meta: false,
-                debug_source: false,
-            },
-        ),
+        Commands::Watch { interval, limit, json, jsonl } => {
+            watch::cmd_watch(interval, limit, json, jsonl)
+        }
+        Commands::Backfill { since, until, chat, limit, jsonl } => {
+            backfill::cmd_backfill(&since, &until, chat, limit, jsonl)
+        }
         Commands::Media { action } => match action {
             MediaAction::Voice {
                 svr_id,
@@ -737,5 +748,24 @@ mod clap_msg_type_wiring_tests {
             msg.contains("未知消息类型") || msg.contains("nope"),
             "unexpected error: {msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod incremental_cli_tests {
+    use super::*;
+
+    #[test]
+    fn watch_accepts_jsonl_as_a_separate_output_mode() {
+        assert!(Cli::try_parse_from(["wx", "watch", "--jsonl"]).is_ok());
+        assert!(Cli::try_parse_from(["wx", "watch", "--json", "--jsonl"]).is_err());
+    }
+
+    #[test]
+    fn backfill_requires_both_time_bounds() {
+        assert!(Cli::try_parse_from(["wx", "backfill", "--since", "2026-01-01"]).is_err());
+        assert!(Cli::try_parse_from([
+            "wx", "backfill", "--since", "2026-01-01", "--until", "2026-01-02", "--jsonl"
+        ]).is_ok());
     }
 }

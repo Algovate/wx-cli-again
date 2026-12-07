@@ -257,12 +257,15 @@ mod tests {
     }
 
     fn tempdir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let pid = std::process::id();
+        let count = NEXT.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let p = std::env::temp_dir().join(format!("wx-cli-meta-test-{}-{}", pid, nanos));
+        let p = std::env::temp_dir().join(format!("wx-cli-meta-test-{pid}-{nanos}-{count}"));
         std::fs::create_dir_all(&p).unwrap();
         p
     }

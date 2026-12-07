@@ -11,7 +11,7 @@ use super::cache::{CacheMode, DbCache};
 use super::meta::{derive_status, discover_unknown_shards, Meta};
 
 /// 静态编译的 Msg 表名正则，避免在热路径中重复编译
-fn msg_table_re() -> &'static Regex {
+pub(super) fn msg_table_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^Msg_[0-9a-f]{32}$").unwrap())
 }
@@ -146,7 +146,7 @@ fn meta_for_shards(
     }
 }
 
-fn meta_for_global_query(
+pub(super) fn meta_for_global_query(
     scanned: usize,
     hit: usize,
     unknown_shards: Vec<String>,
@@ -1700,7 +1700,7 @@ fn contains_search_text(haystack: &str, keyword: &str, keyword_lower: &str) -> b
         || (!keyword_lower.is_empty() && haystack.to_lowercase().contains(keyword_lower))
 }
 
-fn load_id2u(conn: &Connection) -> HashMap<i64, String> {
+pub(super) fn load_id2u(conn: &Connection) -> HashMap<i64, String> {
     let mut map = HashMap::new();
     if let Ok(mut stmt) = conn.prepare("SELECT rowid, user_name FROM Name2Id") {
         let _ = stmt
@@ -1734,7 +1734,7 @@ async fn load_group_nicknames(
     .await?
 }
 
-async fn load_group_nickname_maps(
+pub(super) async fn load_group_nickname_maps(
     db: &DbCache,
     chat_usernames: HashSet<String>,
 ) -> Result<HashMap<String, HashMap<String, String>>> {
@@ -2135,7 +2135,7 @@ fn group_top_senders(
     top_senders
 }
 
-fn sender_username(
+pub(super) fn sender_username(
     real_sender_id: i64,
     content: &str,
     is_group: bool,
@@ -2158,7 +2158,7 @@ fn sender_username(
     String::new()
 }
 
-fn add_sender_identity(
+pub(super) fn add_sender_identity(
     row: &mut Value,
     is_group: bool,
     username: &str,
@@ -2177,7 +2177,7 @@ fn add_sender_identity(
     );
 }
 
-fn sender_label(
+pub(super) fn sender_label(
     real_sender_id: i64,
     content: &str,
     is_group: bool,
@@ -2207,14 +2207,14 @@ fn sender_label(
 ///
 /// SQLite 中 message_content 在未压缩时为 TEXT，zstd 压缩后为 BLOB。
 /// rusqlite 的 Vec<u8> FromSql 只接受 BLOB，读 TEXT 会静默返回空。
-fn get_content_bytes(row: &rusqlite::Row<'_>, idx: usize) -> Vec<u8> {
+pub(super) fn get_content_bytes(row: &rusqlite::Row<'_>, idx: usize) -> Vec<u8> {
     // 先尝试 BLOB，再 fallback 到 TEXT→bytes
     row.get::<_, Vec<u8>>(idx)
         .or_else(|_| row.get::<_, String>(idx).map(|s| s.into_bytes()))
         .unwrap_or_default()
 }
 
-fn decompress_message(data: &[u8], ct: i64) -> String {
+pub(super) fn decompress_message(data: &[u8], ct: i64) -> String {
     if ct == 4 && !data.is_empty() {
         // zstd 压缩
         if let Ok(dec) = zstd::decode_all(data) {
@@ -2311,7 +2311,7 @@ pub fn attach_type_fields(msg: &mut Value, local_type: i64, content: &str) {
     }
 }
 
-fn fmt_content(local_id: i64, local_type: i64, content: &str, is_group: bool) -> String {
+pub(super) fn fmt_content(local_id: i64, local_type: i64, content: &str, is_group: bool) -> String {
     let base = (local_type as u64 & 0xFFFFFFFF) as i64;
     match base {
         3 => return format!("[图片] local_id={}", local_id),
@@ -2634,7 +2634,7 @@ fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
     Some(xml[content_start..content_start + end].trim().to_string())
 }
 
-fn appmsg_url_for_message(local_type: i64, content: &str) -> Option<String> {
+pub(super) fn appmsg_url_for_message(local_type: i64, content: &str) -> Option<String> {
     if (local_type as u64 & 0xFFFFFFFF) != 49 {
         return None;
     }
@@ -3218,7 +3218,7 @@ mod appmsg_tests {
     }
 }
 
-fn fmt_time(ts: i64, fmt: &str) -> String {
+pub(super) fn fmt_time(ts: i64, fmt: &str) -> String {
     Local
         .timestamp_opt(ts, 0)
         .single()

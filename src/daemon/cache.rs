@@ -307,25 +307,11 @@ impl DbCache {
     ///
     /// 大库（message_0/1）上 online 路径避免 10s+ 全量解密。
     pub async fn open_query_conn(&self, rel_key: &str) -> Result<Option<(Connection, CacheMode)>> {
-        let Some(key_hex) = self.key_hex(rel_key) else {
+        let Some(task) = self.online_query_task(rel_key) else {
             return Ok(None);
         };
-        let src = self.source_path(rel_key);
-        if !src.exists() {
-            return Ok(None);
-        }
-
-        let src2 = src.clone();
-        let key2 = key_hex.clone();
-        let online = tokio::task::spawn_blocking(move || sqlcipher::open_encrypted_readonly(&src2, &key2))
-            .await
-            .context("online open task join failed")?;
-
-        match online {
-            Ok(conn) => {
-                // 不刷屏：仅在 debug 或首次可考虑日志；这里用安静路径
-                return Ok(Some((conn, CacheMode::Online)));
-            }
+        match task.await.context("online open task join failed")? {
+            Ok(conn) => return Ok(Some((conn, CacheMode::Online))),
             Err(e) => {
                 eprintln!(
                     "[cache] online 打开失败 {}，回退解密缓存: {:#}",
@@ -344,6 +330,28 @@ impl DbCache {
             .await
             .context("open cached db task join failed")??;
         Ok(Some((conn, mode)))
+    }
+
+    /// A read of the encrypted source with SQLCipher's transaction and WAL semantics.
+    pub async fn open_online_query_conn(&self, rel_key: &str) -> Result<Option<Connection>> {
+        let Some(task) = self.online_query_task(rel_key) else {
+            return Ok(None);
+        };
+        Ok(Some(task.await.context("online open task join failed")??))
+    }
+
+    fn online_query_task(
+        &self,
+        rel_key: &str,
+    ) -> Option<tokio::task::JoinHandle<Result<Connection>>> {
+        let key = self.key_hex(rel_key)?;
+        let src = self.source_path(rel_key);
+        if !src.exists() {
+            return None;
+        }
+        Some(tokio::task::spawn_blocking(move || {
+            sqlcipher::open_encrypted_readonly(&src, &key)
+        }))
     }
 
     fn cache_file_path(&self, rel_key: &str) -> PathBuf {

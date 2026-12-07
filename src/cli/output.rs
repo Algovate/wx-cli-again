@@ -1,4 +1,8 @@
 use chrono::{Local, TimeZone};
+use serde_json::Value;
+use std::io::Write;
+
+use anyhow::Result;
 
 /// 输出格式
 pub enum Fmt {
@@ -38,6 +42,26 @@ pub fn print_value(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
 
 pub fn print_response(data: &serde_json::Value, opts: &OutputOpts) -> anyhow::Result<()> {
     print_value(data, &resolve(opts.json))
+}
+
+pub(super) fn report_coverage(coverage: &crate::ipc::Coverage) {
+    for (label, values) in [
+        ("缺少密钥的分片", &coverage.unknown_shards),
+        ("暂时不可读取的来源", &coverage.unreadable_sources),
+        ("无法确认增量游标的来源", &coverage.cursor_gaps),
+    ] {
+        if !values.is_empty() {
+            eprintln!("[wx] {label}：{}", values.join(", "));
+        }
+    }
+}
+
+pub(super) fn write_jsonl(output: &mut dyn Write, rows: &[Value]) -> Result<()> {
+    for row in rows {
+        serde_json::to_writer(&mut *output, row)?;
+        output.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 pub fn emit_warnings(data: &serde_json::Value) {

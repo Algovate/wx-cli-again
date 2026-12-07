@@ -5,7 +5,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config;
-use crate::ipc::{Request, Response};
+use crate::ipc::{PollPage, Request, Response};
+
+#[derive(Debug)]
+pub(super) struct DaemonResponseError(pub String);
+
+impl std::fmt::Display for DaemonResponseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DaemonResponseError {}
 
 const STARTUP_TIMEOUT_SECS: u64 = 15;
 #[cfg(unix)]
@@ -438,6 +449,21 @@ pub fn send(req: Request) -> Result<Response> {
     }
 }
 
+pub(super) fn send_poll(request: Request) -> Result<PollPage> {
+    let response = send(request).map_err(|error| {
+        if let Some(remote) = error.downcast_ref::<DaemonResponseError>() {
+            if remote.0.contains("unknown variant")
+                && (remote.0.contains("poll_messages") || remote.0.contains("backfill_messages"))
+            {
+                return DaemonResponseError("daemon 版本较旧，请执行 wx daemon stop 后重试".into())
+                    .into();
+            }
+        }
+        error
+    })?;
+    serde_json::from_value(response.data).context("daemon 返回了不兼容的增量响应")
+}
+
 #[cfg(unix)]
 fn send_unix(req: Request) -> Result<Response> {
     use std::os::unix::net::UnixStream;
@@ -458,7 +484,7 @@ fn send_unix(req: Request) -> Result<Response> {
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
 
     if !resp.ok {
-        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
+        return Err(DaemonResponseError(resp.error.unwrap_or_else(|| "未知错误".into())).into());
     }
 
     Ok(resp)
@@ -485,7 +511,7 @@ fn send_windows(req: Request) -> Result<Response> {
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
 
     if !resp.ok {
-        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
+        return Err(DaemonResponseError(resp.error.unwrap_or_else(|| "未知错误".into())).into());
     }
 
     Ok(resp)

@@ -1,153 +1,106 @@
-//! `wx watch` — 轮询 session 变更并打印新消息事件
-
-use super::output::{print_value, OutputOpts};
-use super::transport;
-use crate::ipc::Request;
-use anyhow::Result;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
 use std::thread;
 use std::time::Duration;
 
-fn state_file() -> PathBuf {
-    crate::config::cli_dir().join("watch_state.json")
-}
+use anyhow::{bail, Result};
+use serde_json::Value;
 
-fn load_state() -> HashMap<String, i64> {
-    let Ok(text) = std::fs::read_to_string(state_file()) else {
-        return HashMap::new();
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return HashMap::new();
-    };
-    v.get("sessions")
-        .and_then(|s| s.as_object())
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
-                .collect()
-        })
-        .unwrap_or_default()
-}
+use crate::ipc::{PollStart, Request};
 
-fn save_state(map: &HashMap<String, i64>) {
-    let path = state_file();
-    if let Some(p) = path.parent() {
-        let _ = std::fs::create_dir_all(p);
+use super::{
+    incremental_state::Checkpoint,
+    output,
+    transport::{send_poll, DaemonResponseError},
+};
+
+pub fn cmd_watch(interval_ms: u64, limit: usize, json: bool, jsonl: bool) -> Result<()> {
+    if limit == 0 {
+        bail!("批次大小必须为正数");
     }
-    let _ = std::fs::write(
-        path,
-        serde_json::to_string_pretty(&serde_json::json!({ "sessions": map })).unwrap_or_default(),
-    );
-}
-
-fn file_mtime_ns(p: &std::path::Path) -> u64 {
-    std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .map(|t| {
-            t.duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-}
-
-/// 取 session.db / -wal / -shm 的最大 mtime。
-/// WeChat 常只 append WAL，主文件 mtime 可能长时间不变。
-fn session_source_mtime() -> u64 {
-    let Ok(cfg) = crate::config::load_config() else {
-        return 0;
-    };
-    let base = cfg.db_dir.join("session/session.db");
-    let wal = cfg.db_dir.join("session/session.db-wal");
-    let shm = cfg.db_dir.join("session/session.db-shm");
-    file_mtime_ns(&base)
-        .max(file_mtime_ns(&wal))
-        .max(file_mtime_ns(&shm))
-}
-
-pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()> {
     let interval = Duration::from_millis(interval_ms.max(200));
-    let mut state = load_state();
-    let mut last_mtime = session_source_mtime();
+    let checkpoint = Checkpoint::open("watch")?;
+    let mut start = checkpoint.begin(|| {
+        let now = chrono::Utc::now().timestamp();
+        if let Some(per_chat) = checkpoint.legacy("watch_state.json")? {
+            Ok(PollStart::FromTime {
+                since: now - 86400,
+                per_chat,
+            })
+        } else {
+            Ok(PollStart::FromNow { started_at: now })
+        }
+    })?;
     eprintln!(
-        "watching session.db(+wal) (poll {}ms). Ctrl+C 退出…",
+        "监听本地消息分片（空闲轮询 {}ms），Ctrl+C 退出",
         interval.as_millis()
     );
 
-    // 首次：若无 state，只同步快照不刷屏
-    if state.is_empty() {
-        let resp = transport::send(Request::NewMessages {
-            state: None,
-            limit,
-            with_meta: false,
-            debug_source: false,
-        })?;
-        if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
-            state = obj
-                .iter()
-                .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
-                .collect();
-            save_state(&state);
-            eprintln!("已建立 baseline（{} 会话），等待新消息…", state.len());
-        }
-    }
-
+    let mut previous_coverage = None;
     loop {
-        thread::sleep(interval);
-        let mt = session_source_mtime();
-        if mt != 0 && mt == last_mtime {
-            continue;
-        }
-        last_mtime = mt;
-
-        let resp = transport::send(Request::NewMessages {
-            state: Some(state.clone()),
+        let page = match send_poll(Request::PollMessages {
+            start: start.clone(),
             limit,
             with_meta: false,
             debug_source: false,
-        })?;
-        if !resp.ok {
-            eprintln!("watch error: {}", resp.error.unwrap_or_default());
-            continue;
-        }
-
-        if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
-            state = obj
-                .iter()
-                .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
-                .collect();
-            save_state(&state);
-        }
-
-        let messages = resp
-            .data
-            .get("messages")
-            .cloned()
-            .unwrap_or(serde_json::Value::Array(vec![]));
-        let n = messages.as_array().map(|a| a.len()).unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
-
-        if opts.json {
-            let _ = print_value(&messages, &super::output::resolve(true));
-        } else {
-            // 逐条打印一行摘要
-            if let Some(arr) = messages.as_array() {
-                for m in arr {
-                    let time = m.get("time").and_then(|v| v.as_str()).unwrap_or("");
-                    let chat = m.get("chat").and_then(|v| v.as_str()).unwrap_or("");
-                    let sender = m.get("sender").and_then(|v| v.as_str()).unwrap_or("");
-                    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let one_line: String = content.chars().take(80).collect();
-                    if sender.is_empty() {
-                        println!("{time} [{chat}] {one_line}");
-                    } else {
-                        println!("{time} [{chat}] {sender}: {one_line}");
-                    }
-                }
+        }) {
+            Ok(page) => page,
+            Err(error) if error.downcast_ref::<DaemonResponseError>().is_none() => {
+                eprintln!("[wx] 监听连接失败，稍后重试：{error}");
+                thread::sleep(interval);
+                continue;
             }
+            Err(error) => return Err(error),
+        };
+        let coverage = serde_json::to_value(&page.coverage)?;
+        if previous_coverage.as_ref() != Some(&coverage) {
+            output::report_coverage(&page.coverage);
+            previous_coverage = Some(coverage);
+        }
+        let unchanged =
+            matches!(&start, PollStart::Resume(previous) if previous == &page.next_state);
+        if !page.messages.is_empty() || !unchanged {
+            checkpoint.write_and_commit(
+                &mut std::io::stdout().lock(),
+                &page.next_state,
+                |output| {
+                    if page.messages.is_empty() {
+                        return Ok(());
+                    }
+                    if jsonl {
+                        output::write_jsonl(output, &page.messages)
+                    } else if json {
+                        serde_json::to_writer_pretty(&mut *output, &page.messages)?;
+                        output.write_all(b"\n")?;
+                        Ok(())
+                    } else {
+                        write_summaries(output, &page.messages)
+                    }
+                },
+            )?;
+        }
+        start = PollStart::Resume(page.next_state);
+        if !page.has_more {
+            thread::sleep(interval);
         }
     }
+}
+
+fn write_summaries(output: &mut dyn Write, rows: &[Value]) -> Result<()> {
+    for row in rows {
+        let time = row["time"].as_str().unwrap_or_default();
+        let chat = row["chat"].as_str().unwrap_or_default();
+        let sender = row["sender"].as_str().unwrap_or_default();
+        let content: String = row["content"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(80)
+            .collect();
+        if sender.is_empty() {
+            writeln!(output, "{time} [{chat}] {content}")?;
+        } else {
+            writeln!(output, "{time} [{chat}] {sender}: {content}")?;
+        }
+    }
+    Ok(())
 }

@@ -51,6 +51,8 @@ npx skills add botiverse/wx-cli -g
 
 ### 从源码构建（推荐）
 
+增量状态使用标准库文件锁，源码构建需要 Rust 1.89 或更新版本。
+
 ```bash
 git clone git@github.com:botiverse/wx-cli.git && cd wx-cli
 cargo build --release
@@ -247,6 +249,20 @@ wx search "会议" --in "工作群" --since 2026-01-01
 ```
 
 `--type link` / `--type file` 会包含微信 appmsg 里的链接、文件、合并聊天记录和引用消息等变体；搜索时也会匹配解压后可见的引用原文。
+
+### 增量监听与历史回补
+
+```bash
+wx new-messages --json -n 200
+wx watch --jsonl
+wx backfill --since 2026-11-01 --until 2026-11-02 --chat "工作群" --jsonl
+```
+
+- `new-messages` 每次返回一页。收到 `has_more: true` 后继续调用可读完当前积压。`watch` 自动翻页，并在空闲时按 `--interval` 轮询。首次使用且没有旧状态时，`watch` 从消息库当前快照开始，`new-messages` 从最近 24 小时开始。
+- 新版按账号分别保存 `watch`、`new-messages` 和回补进度。每份旧时间戳状态由升级后首次使用它的账号继承，原文件仍会保留。升级时已有会话的边界秒可能重读。若提示 daemon 版本较旧，执行 `wx daemon stop` 后重试，新 CLI 会启动匹配版本。
+- 增量和回补的消息都带 `event_id`。命令成功写出并 flush 后才保存进度。中断后可能再次收到相同 ID，下游可以用它去重。分散在多个表或分片的消息不保证全局时间排序。
+- `new-messages` 在 `meta.coverage` 报告缺 key、暂不可读来源和游标缺口，`watch` 在 stderr 提示。增量和回补使用 SQLCipher 直接读取已提交的源库数据。暂不可读的来源恢复后会从原进度继续。遇到分片替换或旧游标行已删除时，先用回补检查所需区间。如需重新建立实时基线，停止对应消费者，并把该账号目录下的 `watch.json` 或 `new-messages.json` 移到备份位置。若仍保留对应的旧 `watch_state.json` 或 `last_check.json`，同时备份移出，以免重新迁移，然后再运行命令。账号目录位于 `~/.wx-cli/state/`。
+- 回补的起止时间均含边界。日期形式的结束时间取本地当天 23:59:59。缺分片时会输出可读数据，保留进度并返回非零状态。恢复后用相同范围和会话参数继续，实时游标不受影响。
 
 ### 朋友圈（SNS）
 

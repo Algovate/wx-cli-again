@@ -133,6 +133,13 @@ async fn handle_connection_windows(
     Ok(())
 }
 
+fn poll_response(result: Result<crate::ipc::PollPage>) -> Response {
+    match result.and_then(|page| Ok(serde_json::to_value(page)?)) {
+        Ok(page) => Response::ok(page),
+        Err(error) => Response::err(error.to_string()),
+    }
+}
+
 async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
     use super::query;
     use crate::ipc::Request::*;
@@ -245,6 +252,31 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
             }
+        }
+        PollMessages {
+            start,
+            limit,
+            with_meta,
+            debug_source,
+        } => poll_response(
+            super::incremental::poll(db, &names_arc, start, None, limit, with_meta, debug_source)
+                .await,
+        ),
+        BackfillMessages {
+            range,
+            cursor,
+            limit,
+        } => {
+            let start = cursor.map(crate::ipc::PollStart::Resume).unwrap_or(
+                crate::ipc::PollStart::FromTime {
+                    since: range.since,
+                    per_chat: Default::default(),
+                },
+            );
+            poll_response(
+                super::incremental::poll(db, &names_arc, start, Some(range), limit, false, false)
+                    .await,
+            )
         }
         Favorites {
             limit,
@@ -447,4 +479,155 @@ async fn reload_config(
         "msg_shards": msg_db_keys.len(),
         "contacts": contact_count,
     }))
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn poll_keeps_all_rows_at_same_timestamp() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("wx-poll-test-{}-{nonce}", std::process::id()));
+        let shard = "message/message_0.db";
+        let db_dir = root.join("db_storage");
+        std::fs::create_dir_all(db_dir.join("message")).unwrap();
+        let key = "12".repeat(32);
+        let conn = rusqlite::Connection::open(db_dir.join(shard)).unwrap();
+        let chat = "fixture";
+        let table = format!("Msg_{:x}", md5::compute(chat));
+        conn.execute_batch(&format!(
+            "PRAGMA key = \"x'{key}'\";
+            CREATE TABLE [{table}] (
+                local_id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER,
+                local_type INTEGER, create_time INTEGER, real_sender_id INTEGER,
+                message_content TEXT, WCDB_CT_message_content INTEGER
+            );
+            INSERT INTO [{table}] VALUES
+                (1, 101, 1, 200, 0, 'first', 0),
+                (2, 102, 1, 200, 0, 'second', 0),
+                (3, NULL, 1, 200, 0, 'third', 0);"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let db = DbCache::with_dirs(
+            db_dir.clone(),
+            root.join("cache"),
+            root.join("mtimes.json"),
+            [(shard.to_string(), key.clone())].into(),
+        )
+        .await
+        .unwrap();
+        let names = tokio::sync::RwLock::new(Arc::new(Names {
+            map: Default::default(),
+            md5_to_uname: [(table[4..].to_string(), chat.to_string())].into(),
+            msg_db_keys: vec![shard.into()],
+            biz_msg_db_keys: vec![],
+            verify_flags: Default::default(),
+        }));
+        let mut start = json!({"from_time":{"since":199,"per_chat":{}}});
+        let mut third_id = Value::Null;
+        for (index, message) in ["first", "second", "third"].into_iter().enumerate() {
+            let req = serde_json::from_value(json!({
+                "cmd":"poll_messages", "start":start, "limit":1
+            }))
+            .expect("daemon accepts incremental polling");
+            let response = dispatch(req, &db, &names).await;
+            assert!(response.ok, "{:?}", response.error);
+            assert_eq!(response.data["messages"][0]["content"], message);
+            assert_eq!(response.data["has_more"], index < 2);
+            if index == 2 {
+                third_id = response.data["messages"][0]["event_id"].clone();
+            }
+            start = json!({"resume":response.data["next_state"]});
+        }
+        let latest_checkpoint = start["resume"].clone();
+        let conn = rusqlite::Connection::open(db_dir.join(shard)).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA key = \"x'{key}'\";
+             UPDATE [{table}] SET server_id=103, create_time=202 WHERE local_id=3;
+             INSERT INTO [{table}] VALUES (4, 104, 1, 198, 0, 'late', 0);"
+        ))
+        .unwrap();
+        let request = serde_json::from_value(json!({
+            "cmd":"poll_messages", "start":start, "limit":1
+        }))
+        .unwrap();
+        let late = dispatch(request, &db, &names).await;
+        assert_eq!(late.data["messages"][0]["content"], "late");
+        let request = serde_json::from_value(json!({
+            "cmd":"backfill_messages",
+            "range":{"since":198,"until":198,"chat":"fixture"},
+            "cursor":null,"limit":1
+        }))
+        .unwrap();
+        let backfill = dispatch(request, &db, &names).await;
+        assert!(backfill.ok, "{:?}", backfill.error);
+        assert_eq!(
+            backfill.data["messages"][0]["event_id"],
+            late.data["messages"][0]["event_id"]
+        );
+        assert_eq!(backfill.data["has_more"], false);
+        assert_eq!(backfill.data["coverage"]["cursor_gaps"], json!([]));
+
+        let request = serde_json::from_value(json!({
+            "cmd":"backfill_messages",
+            "range":{"since":202,"until":202,"chat":"fixture"},
+            "cursor":null,"limit":1
+        }))
+        .unwrap();
+        let acknowledged = dispatch(request, &db, &names).await;
+        assert_eq!(acknowledged.data["messages"][0]["event_id"], third_id);
+
+        {
+            let mut guard = names.write().await;
+            Arc::make_mut(&mut guard)
+                .map
+                .insert("fixture".into(), "alias".into());
+        }
+        let range = json!({"since":200,"until":200,"chat":"alias"});
+        let request = serde_json::from_value(json!({
+            "cmd":"backfill_messages", "range":range, "cursor":null, "limit":1
+        }))
+        .unwrap();
+        let alias = dispatch(request, &db, &names).await;
+        assert!(alias.ok, "{:?}", alias.error);
+        assert_eq!(alias.data["messages"][0]["content"], "first");
+        {
+            let mut guard = names.write().await;
+            let names = Arc::make_mut(&mut guard);
+            names.map.clear();
+            names.map.insert("other_user".into(), "alias".into());
+        }
+        let request = serde_json::from_value(json!({
+            "cmd":"backfill_messages", "range":range, "cursor":alias.data["next_state"], "limit":1
+        }))
+        .unwrap();
+        let through_rename = dispatch(request, &db, &names).await;
+        assert!(through_rename.ok, "{:?}", through_rename.error);
+        assert_eq!(through_rename.data["messages"][0]["content"], "second");
+
+        conn.execute_batch(&format!("DELETE FROM [{table}] WHERE local_id=3"))
+            .unwrap();
+        drop(conn);
+        let request = serde_json::from_value(json!({
+            "cmd":"poll_messages", "start":{"resume":latest_checkpoint}, "limit":1
+        }))
+        .unwrap();
+        let gap = dispatch(request, &db, &names).await;
+        assert_eq!(gap.data["messages"], json!([]));
+        assert_eq!(
+            gap.data["coverage"]["cursor_gaps"],
+            json!([format!("{shard}/{table}")])
+        );
+        assert_eq!(gap.data["next_state"], latest_checkpoint);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

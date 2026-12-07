@@ -1,4 +1,5 @@
 pub mod cache;
+pub(crate) mod incremental;
 pub mod meta;
 pub mod query;
 pub mod server;

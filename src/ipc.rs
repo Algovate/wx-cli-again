@@ -1,6 +1,79 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PollStart {
+    Resume(CursorState),
+    FromTime {
+        since: i64,
+        per_chat: BTreeMap<String, i64>,
+    },
+    FromNow {
+        started_at: i64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackfillRange {
+    pub since: i64,
+    pub until: i64,
+    pub chat: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CursorState {
+    pub version: u32,
+    pub account: String,
+    pub since: i64,
+    pub per_chat: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub reported_timestamps: BTreeMap<String, i64>,
+    pub range: Option<BackfillRange>,
+    #[serde(default)]
+    pub backfill_username: Option<String>,
+    pub sources: BTreeMap<String, SourceCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceCursor {
+    pub generation: String,
+    pub file_identity: String,
+    pub ceiling: i64,
+    pub anchor: Option<RowAnchor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RowAnchor {
+    pub local_id: i64,
+    pub server_id: Option<i64>,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Coverage {
+    pub unknown_shards: Vec<String>,
+    pub unreadable_sources: Vec<String>,
+    pub cursor_gaps: Vec<String>,
+}
+
+impl Coverage {
+    pub fn complete(&self) -> bool {
+        self.unknown_shards.is_empty()
+            && self.unreadable_sources.is_empty()
+            && self.cursor_gaps.is_empty()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PollPage {
+    pub messages: Vec<Value>,
+    pub next_state: CursorState,
+    pub has_more: bool,
+    pub coverage: Coverage,
+    pub meta: Value,
+}
 
 /// CLI 向 daemon 发送的请求（换行符分隔 JSON，与 Python 版兼容）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +159,19 @@ pub enum Request {
         with_meta: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
+    },
+    PollMessages {
+        start: PollStart,
+        limit: usize,
+        #[serde(default)]
+        with_meta: bool,
+        #[serde(default)]
+        debug_source: bool,
+    },
+    BackfillMessages {
+        range: BackfillRange,
+        cursor: Option<CursorState>,
+        limit: usize,
     },
     Stats {
         chat: String,
